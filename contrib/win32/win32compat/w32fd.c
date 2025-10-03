@@ -66,9 +66,10 @@ static struct w32fd_table fd_table;
 /* main thread handle*/
 HANDLE main_thread;
 
-void fd_table_set(struct w32_io* pio, int index);
 
 void fd_decode_state(char*);
+static int fd_table_get_min_index(void);
+static void fd_table_set(struct w32_io* pio, int index);
 #define POSIX_FD_STATE "c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE"
 #define POSIX_CHROOTW L"c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_CHROOT"
 
@@ -336,7 +337,6 @@ int
 w32_accept(int fd, struct sockaddr* addr, int* addrlen)
 {
 	CHECK_FD(fd);
-	CHECK_SOCK_IO(fd_table.w32_ios[fd]);
 	int min_index = fd_table_get_min_index();
 	struct w32_io* pio = NULL;
 
@@ -344,10 +344,23 @@ w32_accept(int fd, struct sockaddr* addr, int* addrlen)
 		return -1;
 
 	if (fd_table.w32_ios[fd]->type == NONSOCK_FD) {
-		errno = ENOTSUP;
-		verbose("Unix domain server sockets are not supported");
-		return -1;
+		/* Check if this is a named pipe that can accept connections */
+		if (GetFileType(fd_table.w32_ios[fd]->handle) == FILE_TYPE_PIPE) {
+			pio = fileio_accept(fd_table.w32_ios[fd], addr, addrlen);
+			if (!pio)
+				return -1;
+			pio->type = NONSOCK_FD;
+			fd_table_set(pio, min_index);
+			debug4("pipe accept: io:%p, fd:%d", pio, min_index);
+			return min_index;
+		} else {
+			errno = ENOTSUP;
+			verbose("Unix domain server sockets are not supported");
+			return -1;
+		}
 	}
+
+	CHECK_SOCK_IO(fd_table.w32_ios[fd]);
 
 	pio = socketio_accept(fd_table.w32_ios[fd], addr, addrlen);
 	if (!pio)
@@ -553,6 +566,27 @@ w32_open(const char *pathname, int flags, ... /* arg */)
 	fd_table_set(pio, min_index);
 	debug4("open - handle:%p, io:%p, fd:%d", pio->handle, pio, min_index);
 	debug5("open - path:%s", pathname);
+	return min_index;
+}
+
+int
+w32_agent_listener(const char *pipe_name)
+{
+	int min_index = fd_table_get_min_index();
+	struct w32_io* pio;
+
+	errno = 0;
+	if (min_index == -1)
+		return -1;
+
+	pio = fileio_agent_listener(pipe_name);
+	if (pio == NULL)
+		return -1;
+
+	pio->type = NONSOCK_FD;
+	fd_table_set(pio, min_index);
+	debug4("agent_listener - handle:%p, io:%p, fd:%d", pio->handle, pio, min_index);
+	debug5("agent_listener - pipe:%s", pipe_name);
 	return min_index;
 }
 

@@ -52,6 +52,122 @@
 /* internal write buffer size */
 #define WRITE_BUFFER_SIZE 100*1024
 
+/* Named pipe management for agent forwarding */
+#define MAX_NAMED_PIPES 32
+#define INVALID_PIPE_SLOT -1
+
+struct named_pipe_entry {
+	char *pipe_name;		/* Full pipe name */
+	SECURITY_ATTRIBUTES sec_attr;	/* Security attributes used for creation */
+	BOOL in_use;			/* Whether this entry is active */
+};
+
+static struct named_pipe_entry pipe_table[MAX_NAMED_PIPES];
+static CRITICAL_SECTION pipe_table_lock;
+static BOOL pipe_table_initialized = FALSE;
+
+/* Initialize the named pipe table */
+static void
+pipe_table_init(void)
+{
+	if (!pipe_table_initialized) {
+		InitializeCriticalSection(&pipe_table_lock);
+		memset(pipe_table, 0, sizeof(pipe_table));
+		pipe_table_initialized = TRUE;
+	}
+}
+
+/* Find a free slot in the pipe table */
+static int
+pipe_table_get_free_slot(void)
+{
+	int i;
+	EnterCriticalSection(&pipe_table_lock);
+	for (i = 0; i < MAX_NAMED_PIPES; i++) {
+		if (!pipe_table[i].in_use) {
+			pipe_table[i].in_use = TRUE;
+			LeaveCriticalSection(&pipe_table_lock);
+			return i;
+		}
+	}
+	LeaveCriticalSection(&pipe_table_lock);
+	return -1;
+}
+
+/* Register a named pipe in the table */
+static int
+pipe_table_register(const char* pipe_name, SECURITY_ATTRIBUTES* sec_attr)
+{
+	int slot = pipe_table_get_free_slot();
+	if (slot == -1)
+		return -1;
+	
+	EnterCriticalSection(&pipe_table_lock);
+	pipe_table[slot].pipe_name = _strdup(pipe_name);
+	if (sec_attr) {
+		pipe_table[slot].sec_attr = *sec_attr;
+	} else {
+		memset(&pipe_table[slot].sec_attr, 0, sizeof(SECURITY_ATTRIBUTES));
+		pipe_table[slot].sec_attr.bInheritHandle = TRUE;
+		pipe_table[slot].sec_attr.nLength = sizeof(SECURITY_ATTRIBUTES);
+	}
+	LeaveCriticalSection(&pipe_table_lock);
+	return slot;
+}
+
+/* Create a new instance of a registered named pipe */
+static HANDLE
+pipe_table_create_instance(int slot)
+{
+	HANDLE pipe_handle = INVALID_HANDLE_VALUE;
+	
+	if (slot < 0 || slot >= MAX_NAMED_PIPES)
+		return INVALID_HANDLE_VALUE;
+		
+	if (!pipe_table_initialized)
+		return INVALID_HANDLE_VALUE;
+		
+	EnterCriticalSection(&pipe_table_lock);
+	if (pipe_table[slot].in_use && pipe_table[slot].pipe_name) {
+		pipe_handle = CreateNamedPipeA(pipe_table[slot].pipe_name,
+			PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+			PIPE_TYPE_BYTE | PIPE_WAIT,
+			PIPE_UNLIMITED_INSTANCES,
+			4096,
+			4096,
+			0,
+			&pipe_table[slot].sec_attr);
+		
+		if (pipe_handle == INVALID_HANDLE_VALUE) {
+			debug3("pipe_table_create_instance - CreateNamedPipeA failed, error:%d", GetLastError());
+		}
+	} else {
+		debug3("pipe_table_create_instance - slot %d not in use or no pipe name", slot);
+	}
+	LeaveCriticalSection(&pipe_table_lock);
+	return pipe_handle;
+}
+
+/* Unregister a named pipe from the table */
+static void
+pipe_table_unregister(int slot)
+{
+	if (slot == INVALID_PIPE_SLOT || slot >= MAX_NAMED_PIPES)
+		return;
+		
+	/* Don't try to unregister if pipe table was never initialized */
+	if (!pipe_table_initialized)
+		return;
+		
+	EnterCriticalSection(&pipe_table_lock);
+	if (pipe_table[slot].in_use) {
+		free(pipe_table[slot].pipe_name);
+		pipe_table[slot].pipe_name = NULL;
+		pipe_table[slot].in_use = FALSE;
+	}
+	LeaveCriticalSection(&pipe_table_lock);
+}
+
 /*
 * A ACE is a binary data structure of changeable length
 * https://msdn.microsoft.com/en-us/library/windows/desktop/aa374928(v=vs.85).aspx
@@ -116,7 +232,194 @@ fileio_afunix_socket()
 	}
 
 	memset(ret, 0, sizeof(struct w32_io));
+	ret->pipe_table_slot = INVALID_PIPE_SLOT;
 	return ret;
+}
+
+/* Create a named pipe for SSH agent forwarding */
+struct w32_io*
+fileio_agent_listener(const char* pipe_name)
+{
+	struct w32_io* pio = NULL;
+	HANDLE pipe_handle = INVALID_HANDLE_VALUE;
+	SECURITY_ATTRIBUTES sec_attributes;
+	int pipe_slot = -1;
+
+	debug4("fileio_agent_listener - pipe_name:%s", pipe_name);
+
+	if (pipe_name == NULL) {
+		errno = EINVAL;
+		debug3("fileio_agent_listener - invalid pipe name");
+		return NULL;
+	}
+
+	/* Initialize pipe table if needed */
+	pipe_table_init();
+
+	sec_attributes.bInheritHandle = TRUE;
+	sec_attributes.lpSecurityDescriptor = NULL;
+	sec_attributes.nLength = sizeof(sec_attributes);
+
+	/* Register the pipe in the table for future instances */
+	pipe_slot = pipe_table_register(pipe_name, &sec_attributes);
+	if (pipe_slot == -1) {
+		errno = ENOMEM;
+		debug3("fileio_agent_listener - pipe table full");
+		return NULL;
+	}
+
+	/* Create named pipe for agent forwarding */
+	pipe_handle = CreateNamedPipeA(pipe_name,
+		PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+		PIPE_TYPE_BYTE | PIPE_WAIT,
+		PIPE_UNLIMITED_INSTANCES,
+		4096,
+		4096,
+		0,
+		&sec_attributes);
+
+	if (pipe_handle == INVALID_HANDLE_VALUE) {
+		errno = errno_from_Win32LastError();
+		debug3("fileio_agent_listener - CreateNamedPipe ERROR:%d", GetLastError());
+		pipe_table_unregister(pipe_slot);
+		return NULL;
+	}
+
+	/* Create w32_io structure for the pipe */
+	pio = (struct w32_io*)malloc(sizeof(struct w32_io));
+	if (pio == NULL) {
+		errno = ENOMEM;
+		debug3("fileio_agent_listener - malloc ERROR");
+		CloseHandle(pipe_handle);
+		pipe_table_unregister(pipe_slot);
+		return NULL;
+	}
+
+	memset(pio, 0, sizeof(struct w32_io));
+	pio->handle = pipe_handle;
+	pio->pipe_table_slot = pipe_slot;
+
+	debug4("fileio_agent_listener - success, io:%p, slot:%d", pio, pipe_slot);
+	return pio;
+}
+
+/* Accept a connection on a named pipe server */
+struct w32_io*
+fileio_accept(struct w32_io* pio_server, struct sockaddr* addr, int* addrlen)
+{
+	struct w32_io* pio_client = NULL;
+	OVERLAPPED ol;
+	DWORD bytes_transferred;
+
+	debug4("fileio_accept - server io:%p, handle:%p", pio_server, 
+		pio_server ? pio_server->handle : NULL);
+
+	if (pio_server == NULL || pio_server->handle == INVALID_HANDLE_VALUE) {
+		errno = EINVAL;
+		debug3("fileio_accept - invalid server handle: pio_server=%p, handle=%p", 
+			pio_server, pio_server ? pio_server->handle : NULL);
+		return NULL;
+	}
+
+	/* Set up overlapped structure for ConnectNamedPipe */
+	memset(&ol, 0, sizeof(ol));
+	ol.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (ol.hEvent == NULL) {
+		errno = errno_from_Win32LastError();
+		debug3("fileio_accept - CreateEvent ERROR:%d", GetLastError());
+		return NULL;
+	}
+
+	/* Wait for a client to connect to the existing named pipe */
+	if (!ConnectNamedPipe(pio_server->handle, &ol)) {
+		DWORD error = GetLastError();
+		if (error == ERROR_IO_PENDING) {
+			/* Wait a very short time to see if a client connects */
+			DWORD wait_result = WaitForSingleObject(ol.hEvent, 10); /* 10ms timeout */
+			if (wait_result == WAIT_TIMEOUT) {
+				/* Cancel the pending operation before returning */
+				CancelIo(pio_server->handle);
+				/* Wait for the cancel to complete */
+				WaitForSingleObject(ol.hEvent, 100);
+				CloseHandle(ol.hEvent);
+				errno = EWOULDBLOCK;
+				debug4("fileio_accept - no client waiting (timeout)");
+				return NULL;
+			} else if (wait_result != WAIT_OBJECT_0) {
+				/* Error waiting - cancel the operation */
+				CancelIo(pio_server->handle);
+				WaitForSingleObject(ol.hEvent, 100);
+				CloseHandle(ol.hEvent);
+				errno = errno_from_Win32LastError();
+				debug3("fileio_accept - WaitForSingleObject ERROR:%d", GetLastError());
+				return NULL;
+			}
+			/* Client connected, get the result */
+			if (!GetOverlappedResult(pio_server->handle, &ol, &bytes_transferred, FALSE)) {
+				errno = errno_from_Win32LastError();
+				debug3("fileio_accept - GetOverlappedResult ERROR:%d", GetLastError());
+				CloseHandle(ol.hEvent);
+				return NULL;
+			}
+		} else if (error != ERROR_PIPE_CONNECTED) {
+			errno = errno_from_Win32LastError();
+			debug3("fileio_accept - ConnectNamedPipe ERROR:%d (handle:%p)", error, pio_server->handle);
+			CloseHandle(ol.hEvent);
+			return NULL;
+		} else {
+			debug4("fileio_accept - client already connected (ERROR_PIPE_CONNECTED)");
+		}
+	}
+
+	CloseHandle(ol.hEvent);
+
+	/* Create w32_io structure for the connected client */
+	pio_client = (struct w32_io*)malloc(sizeof(struct w32_io));
+	if (pio_client == NULL) {
+		errno = ENOMEM;
+		debug3("fileio_accept - malloc ERROR");
+		return NULL;
+	}
+
+	memset(pio_client, 0, sizeof(struct w32_io));
+	pio_client->pipe_table_slot = INVALID_PIPE_SLOT;  /* Client connections don't manage pipe table */
+	/* The client gets the connected pipe handle */
+	pio_client->handle = pio_server->handle;
+	
+	/* Validate that the client handle is valid */
+	if (pio_client->handle == INVALID_HANDLE_VALUE || pio_client->handle == NULL) {
+		debug3("fileio_accept - invalid client handle: %p", pio_client->handle);
+		free(pio_client);
+		errno = EIO;
+		return NULL;
+	}
+	
+	/* 
+	 * Create a new named pipe instance for the server to accept the next client.
+	 * This follows the Windows named pipe model where each connection uses
+	 * a separate pipe instance, but they all have the same name.
+	 */
+	if (pio_server->pipe_table_slot != INVALID_PIPE_SLOT && 
+		pio_server->pipe_table_slot >= 0 && pio_server->pipe_table_slot < MAX_NAMED_PIPES) {
+		HANDLE new_pipe = pipe_table_create_instance(pio_server->pipe_table_slot);
+		if (new_pipe != INVALID_HANDLE_VALUE) {
+			HANDLE old_handle = pio_server->handle;
+			pio_server->handle = new_pipe;
+			debug4("fileio_accept - created new pipe instance for server: old=%p, new=%p", 
+				old_handle, new_pipe);
+		} else {
+			debug3("fileio_accept - failed to create new pipe instance, slot=%d", 
+				pio_server->pipe_table_slot);
+			/* Don't invalidate server handle here - keep it working for this connection */
+			debug3("fileio_accept - keeping existing server handle active");
+		}
+	} else {
+		debug3("fileio_accept - invalid pipe table slot (%d), keeping server handle", 
+			pio_server->pipe_table_slot);
+	}
+
+	debug4("fileio_accept - success, client io:%p", pio_client);
+	return pio_client;
 }
 
 int
@@ -253,6 +556,8 @@ fileio_pipe(struct w32_io* pio[2], int duplex)
 
 	memset(pio_read, 0, sizeof(struct w32_io));
 	memset(pio_write, 0, sizeof(struct w32_io));
+	pio_read->pipe_table_slot = INVALID_PIPE_SLOT;
+	pio_write->pipe_table_slot = INVALID_PIPE_SLOT;
 
 	pio_read->handle = read_handle;
 	pio_write->handle = write_handle;
@@ -512,6 +817,7 @@ fileio_open(const char *path_utf8, int flags, mode_t mode)
 	}
 
 	memset(pio, 0, sizeof(struct w32_io));
+	pio->pipe_table_slot = INVALID_PIPE_SLOT;
 
 	if (flags & O_NONBLOCK)
 		pio->fd_status_flags = O_NONBLOCK;
@@ -1112,6 +1418,13 @@ fileio_close(struct w32_io* pio)
 	/* let queued APCs (if any) drain */
 	SleepEx(0, TRUE);
 	CloseHandle(WINHANDLE(pio));
+	
+	/* Clean up pipe table entry if this was a named pipe server */
+	if (pio->pipe_table_slot != INVALID_PIPE_SLOT) {
+		pipe_table_unregister(pio->pipe_table_slot);
+		debug4("fileio_close - unregistered pipe table slot %d", pio->pipe_table_slot);
+	}
+	
 	if (pio->read_details.buf)
 		free(pio->read_details.buf);
 	if (pio->write_details.buf)

@@ -96,6 +96,11 @@
 #include "atomicio.h"
 #include "pal_doexec.h"
 
+#ifdef WINDOWS
+#include "contrib/win32/win32compat/w32fd.h"
+#include "contrib/win32/win32compat/misc_internal.h"
+#endif
+
 #if defined(KRB5) && defined(USE_AFS)
 #include <kafs.h>
 #endif
@@ -208,6 +213,28 @@ auth_input_request_forwarding(struct ssh *ssh, struct passwd * pw)
 	/* Temporarily drop privileged uid for mkdir/bind. */
 	temporarily_use_uid(pw);
 
+#ifdef WINDOWS
+	static int pipe_counter = 0;
+	char pipe_name[PATH_MAX];
+
+	/* Create unique name for named pipe */
+	if (-1 == sprintf_s(pipe_name, PATH_MAX, "\\\\.\\pipe\\openssh-ssh-agent.%08x.%08x",
+		GetCurrentProcessId(), pipe_counter++)) {
+		errno = EOTHER;
+		debug3("agent forwarding - ERROR creating pipe name %d", errno);
+		goto authsock_err;
+	}
+
+	/* Create named pipe listener and get file descriptor */
+	sock = w32_agent_listener(pipe_name);
+	if (sock == -1) {
+		debug3("agent forwarding - failed to create pipe listener");
+		goto authsock_err;
+	}
+	
+	auth_sock_name = xstrdup(pipe_name);
+	
+#else // else WINDOWS
 	/* Allocate a buffer for the socket name, and format the name. */
 	auth_sock_dir = xstrdup("/tmp/ssh-XXXXXXXXXX");
 
@@ -226,6 +253,7 @@ auth_input_request_forwarding(struct ssh *ssh, struct passwd * pw)
 
 	/* Start a Unix listener on auth_sock_name. */
 	sock = unix_listener(auth_sock_name, SSH_LISTEN_BACKLOG, 0);
+#endif // else WINDOWS
 
 	/* Restore the privileged uid. */
 	restore_uid();

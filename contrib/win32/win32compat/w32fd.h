@@ -94,6 +94,9 @@ struct w32_io {
 	enum w32_io_type type;		/*hanldle type*/
 	DWORD fd_flags;			/*fd flags from POSIX*/
 	DWORD fd_status_flags;		/*fd status flags from POSIX*/
+	
+	/*for named pipes - slot in the pipe table for recreating instances*/
+	int pipe_table_slot;
 
 	/*underlying w32 handle*/
 	union {
@@ -155,7 +158,9 @@ void fileio_on_select(struct w32_io* pio, BOOL rd);
 int fileio_close(struct w32_io* pio);
 int fileio_pipe(struct w32_io* pio[2], int);
 struct w32_io* fileio_afunix_socket();
+struct w32_io* fileio_agent_listener(const char* pipe_name);
 int fileio_connect(struct w32_io*, char*);
+struct w32_io* fileio_accept(struct w32_io* pio_server, struct sockaddr* addr, int* addrlen);
 struct w32_io* fileio_open(const char *pathname, int flags, mode_t mode);
 int fileio_read(struct w32_io* pio, void *dst, size_t max);
 int fileio_write_wrapper(struct w32_io* pio, const void* buf, size_t bytes_to_copy);
@@ -168,3 +173,6 @@ FILE* fileio_fdopen(struct w32_io* pio, const char *mode);
 ssize_t fileio_readlink(const char *path, char *buf, size_t bufsiz);
 int fileio_symlink(const char *target, const char *linkpath);
 int fileio_link(const char *oldpath, const char *newpath);
+
+/* Windows-specific functions */
+int w32_agent_listener(const char *pipe_name);
